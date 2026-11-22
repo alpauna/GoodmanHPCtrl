@@ -408,6 +408,13 @@ void GoodmanHP::checkFanFault() {
         _fanNoCurrentStartTick = 0;
         return;
     }
+    // Outdoor fan is intentionally off during defrost — don't treat that as a
+    // fan failure. The watchdog re-arms as soon as the state leaves DEFROST.
+    if (_state == State::DEFROST) {
+        _fanNoCurrentStartTick = 0;
+        _fanLowConsecutive = 0;
+        return;
+    }
     if (fanCur == nullptr || !fanCur->isValid()) {
         // Without a valid FAN current reading we cannot judge; do not false-trip
         _fanNoCurrentStartTick = 0;
@@ -502,6 +509,68 @@ void GoodmanHP::checkFanFault() {
     if (_stateChangeCb) _stateChangeCb(State::ERROR, oldState);
 }
 
+// Compressor no-current watchdog: CNT is on but the compressor draws ~0 A.
+// That means the compressor's internal overload or a high-pressure switch has
+// opened. Drop CNT, end any defrost, and hold CNT off for
+// COMP_NO_CURRENT_LOCKOUT_MS so the overload can reset with the contactor open.
+void GoodmanHP::checkCompressorNoCurrent() {
+    OutPin* cnt = getOutput("CNT");
+    CurrentSensor* compCur = getCurrentSensor("COMPRESSOR_CURRENT");
+    uint32_t now = millis();
+
+    if (_compNoCurrent) {
+        if (cnt != nullptr && cnt->isOn()) {
+            cnt->turnOff();
+            _cntActivated = false;
+            Log.error("HP", "COMP_NOCUR: CNT forced OFF during lockout (state=%s)", getStateString());
+        }
+        if (now - _compNoCurrentStartTick >= COMP_NO_CURRENT_LOCKOUT_MS) {
+            _compNoCurrent = false;
+            _compLowStartTick = 0;
+            Log.warn("HP", "COMP_NOCUR: lockout complete after %lu min, allowing CNT again (Y=%d state=%s)",
+                     COMP_NO_CURRENT_LOCKOUT_MS / 60000UL, isYActive() ? 1 : 0, getStateString());
+        }
+        return;
+    }
+
+    if (cnt == nullptr || !cnt->isOn() || compCur == nullptr || !compCur->isValid()) {
+        _compLowStartTick = 0;
+        return;
+    }
+    uint32_t onTick = cnt->getOnTick();
+    if (onTick == 0 || now - onTick < COMP_START_GRACE_MS) {
+        _compLowStartTick = 0;
+        return;
+    }
+
+    float amps = compCur->getRMSAmps();
+    if (amps >= COMP_MIN_RUNNING_AMPS) {
+        _compLowStartTick = 0;
+        return;
+    }
+    if (_compLowStartTick == 0) {
+        _compLowStartTick = now;
+        Log.warn("HP", "COMP_NOCUR: compressor current %.2fA < %.2fA with CNT on, watching %lus (state=%s)",
+                 amps, COMP_MIN_RUNNING_AMPS, COMP_NO_CURRENT_TIMEOUT_MS / 1000UL, getStateString());
+        return;
+    }
+    if (now - _compLowStartTick < COMP_NO_CURRENT_TIMEOUT_MS) return;
+
+    // === Trip ===
+    Log.error("HP", "COMP_NOCUR: TRIP — compressor %.2fA for %lus with CNT on (state=%s, CNT on %lus) — likely internal overload/HPS open; %lu min lockout",
+              amps, (now - _compLowStartTick) / 1000UL, getStateString(), (now - onTick) / 1000UL,
+              COMP_NO_CURRENT_LOCKOUT_MS / 60000UL);
+    _compNoCurrent = true;
+    _compNoCurrentStartTick = now;
+    _compLowStartTick = 0;
+    if (_softwareDefrost && !_defrostExiting) {
+        Log.error("HP", "COMP_NOCUR: ending defrost early");
+        stopSoftwareDefrost();
+    }
+    cnt->turnOff();
+    _cntActivated = false;
+}
+
 bool GoodmanHP::isFanFaultActive() const {
     return _fanFault;
 }
@@ -566,6 +635,7 @@ void GoodmanHP::update() {
     checkAmbientTemp();
     checkYAndActivateCNT();
     checkFanFault();
+    checkCompressorNoCurrent();
     accumulateHeatRuntime();
     updateState();
     checkDefrostNeeded();
@@ -965,7 +1035,7 @@ void GoodmanHP::checkYAndActivateCNT() {
         // calls updateState() right after this, so _state reflects the previous
         // tick's authoritative decision — this function never activates CNT
         // ahead of the state machine actually deciding to run. See BUG-016.
-        if (_state == State::OFF || _lpsFault || _lowTemp || _compressorOverTemp || _suctionLowTemp || _rvFail || _fanFault || isOvercurrentActive() || isLockedRotorActive() || _softwareDefrost || _defrostExiting || _coolTransition || _coolCntPending || _heatTransition || _heatCntPending || _rvHoldActive) return;
+        if (_state == State::OFF || _lpsFault || _lowTemp || _compressorOverTemp || _suctionLowTemp || _rvFail || _fanFault || _compNoCurrent || isOvercurrentActive() || isLockedRotorActive() || _softwareDefrost || _defrostExiting || _coolTransition || _coolCntPending || _heatTransition || _heatCntPending || _rvHoldActive) return;
         // Check if CNT was off for less than 5 minutes - if so, enforce short cycle delay
         uint32_t offElapsed = millis() - cnt->getOffTick();
         bool activated = false;
@@ -1784,6 +1854,7 @@ void GoodmanHP::validateOutputStates() {
         else if (_suctionLowTemp)         faultName = "suction low temp";
         else if (_lpsFault)               faultName = "LPS fault";
         else if (_fanFault)               faultName = "FAN fault";
+        else if (_compNoCurrent)          faultName = "compressor no-current";
         else if (_lowTemp)                faultName = "LOW_TEMP";
         else if (_rvFail && !_softwareDefrost) faultName = "RV fail";
 
@@ -2342,6 +2413,16 @@ void GoodmanHP::checkDefrostNeeded() {
         // Safety timeout
         if (elapsed >= DEFROST_TIMEOUT_MS) {
             Log.error("HP", "Defrost timeout (%lu min), forcing stop", DEFROST_TIMEOUT_MS / 60000UL);
+            stopSoftwareDefrost();
+            return;
+        }
+
+        // Defrost thermostat opened → coil is clear of ice. Exit now, like the
+        // stock Goodman board; running on with the outdoor fan off only builds
+        // head pressure and overheats the compressor.
+        if (!isDFTActive()) {
+            Log.info("HP", "Defrost complete: DFT open (coil clear) after %lu sec (band=%s)",
+                     elapsed / 1000UL, getActiveDefrostBandString());
             stopSoftwareDefrost();
             return;
         }

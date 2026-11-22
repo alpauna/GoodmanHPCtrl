@@ -36,7 +36,7 @@ class GoodmanHP {
     static constexpr float DEFROST_WARM_EXIT_F = 60.0f;
     static constexpr float DEFROST_COLD_MAX_TEMP_F = 23.0f;
     static constexpr float DEFROST_WARM_MIN_TEMP_F = 31.0f;
-    static const uint32_t DEFROST_TIMEOUT_MS = 15UL * 60 * 1000;         // 15 min safety timeout
+    static const uint32_t DEFROST_TIMEOUT_MS = 10UL * 60 * 1000;         // 10 min safety timeout (matches Goodman board max)
     static const uint32_t DEFROST_COND_CHECK_MS = 60UL * 1000;            // 1 min condenser recheck
     static constexpr float DEFAULT_LOW_TEMP_F = 20.0f;
     static constexpr float DEFAULT_HIGH_AMBIENT_HEAT_LOCKOUT_F = 70.0f;  // Block HEAT above this ambient temp
@@ -76,6 +76,14 @@ class GoodmanHP {
     static constexpr float FAN_MIN_RUNNING_AMPS = 0.3f;              // Below this = FAN not running
     static const uint32_t FAN_NO_CURRENT_TIMEOUT_MS = 20UL * 1000;   // 20s to see FAN current
     static const uint32_t FAN_FAULT_ERROR_MS       = 3UL * 60 * 1000; // 3 min ERROR lockout
+
+    // Compressor no-current protection: CNT energized but the compressor draws
+    // ~0 A means its internal overload (or a high-pressure switch) has opened.
+    // Drop CNT so it isn't hammered as the overload resets, and hold it off.
+    static constexpr float COMP_MIN_RUNNING_AMPS = 1.0f;               // Running draw is ~8-13 A
+    static const uint32_t COMP_START_GRACE_MS       = 10UL * 1000;     // Ignore first 10s after CNT on
+    static const uint32_t COMP_NO_CURRENT_TIMEOUT_MS = 10UL * 1000;    // Low for 10s = tripped
+    static const uint32_t COMP_NO_CURRENT_LOCKOUT_MS = 5UL * 60 * 1000; // 5 min cool-down lockout
 
     GoodmanHP(Scheduler *ts);
 
@@ -149,6 +157,7 @@ class GoodmanHP {
 
     // FAN fault detection (no fan current while compressor running)
     bool isFanFaultActive() const;
+    bool isCompNoCurrentActive() const { return _compNoCurrent; }
     uint32_t getFanFaultRemainingMs() const;
     void clearFanFault();
 
@@ -346,6 +355,11 @@ class GoodmanHP {
     uint8_t _fanLowConsecutive;       // Consecutive low-current reads (gates spurious single-sample glitches)
     static const uint8_t FAN_LOW_CONSECUTIVE_REQUIRED = 3;  // Require 3 consecutive low reads (~3s) before arming watchdog
 
+    // Compressor no-current (internal overload / HPS open while CNT is on)
+    bool _compNoCurrent = false;          // True while lockout is latched
+    uint32_t _compNoCurrentStartTick = 0; // millis() when lockout began
+    uint32_t _compLowStartTick = 0;       // millis() when compressor current first read low with CNT on (0 = clear)
+
     bool _manualOverride;
     uint32_t _manualOverrideStart;
     bool _startupLockout;
@@ -362,6 +376,7 @@ class GoodmanHP {
     void checkHighSuctionTemp();
     void checkYAndActivateCNT();
     void checkFanFault();
+    void checkCompressorNoCurrent();
     void updateState();
     void accumulateHeatRuntime();
     void checkDefrostNeeded();
