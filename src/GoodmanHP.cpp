@@ -391,6 +391,13 @@ void GoodmanHP::checkFanFault() {
         _fanNoCurrentStartTick = 0;
         return;
     }
+    // Outdoor fan is intentionally off during defrost — don't treat that as a
+    // fan failure. The watchdog re-arms as soon as the state leaves DEFROST.
+    if (_state == State::DEFROST) {
+        _fanNoCurrentStartTick = 0;
+        _fanLowConsecutive = 0;
+        return;
+    }
     if (fanCur == nullptr || !fanCur->isValid()) {
         // Without a valid FAN current reading we cannot judge; do not false-trip
         _fanNoCurrentStartTick = 0;
