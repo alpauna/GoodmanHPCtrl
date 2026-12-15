@@ -746,7 +746,9 @@ void GoodmanHP::checkAmbientTemp() {
 
 void GoodmanHP::applyLowTempOutputs() {
     // _lowTemp (set and cleared only by checkAmbientTemp(), after 10 min of
-    // validation) is the single control for AUX. CNT and FAN are off with it.
+    // validation) is the single control for AUX. AUX is the thermostat's "outside
+    // temp OK" signal: ON normally, OFF in LOW_TEMP, so a lost signal also reads
+    // as too cold (furnace only). CNT and FAN are held off in LOW_TEMP.
     if (_lowTemp) {
         OutPin* cnt = getOutput("CNT");
         OutPin* fan = getOutput("FAN");
@@ -756,7 +758,7 @@ void GoodmanHP::applyLowTempOutputs() {
     }
 
     OutPin* aux = getOutput("AUX");
-    bool auxOn = _lowTemp && _lowTempEnableAux;
+    bool auxOn = !(_lowTemp && _lowTempEnableAux);
     if (aux != nullptr && aux->isPinOn() != auxOn) {
         if (auxOn) aux->turnOn(); else aux->turnOff();
         Log.info("HP", "AUX turned %s (LOW_TEMP %s)", auxOn ? "ON" : "OFF", _lowTemp ? "active" : "not active");
@@ -2505,10 +2507,8 @@ String GoodmanHP::setManualOutput(const String& name, bool on) {
     OutPin* pin = getOutput(name);
     if (pin == nullptr) return "Output not found: " + name;
 
-    // CNT/FAN and AUX are mutually exclusive, in manual override too
-    auto isOutOn = [this](const char* n) { OutPin* p = getOutput(n); return p != nullptr && p->isPinOn(); };
-    if (on && (name == "CNT" || name == "FAN") && (_lowTemp || isOutOn("AUX"))) return name + " blocked: low temp or AUX on";
-    if (on && name == "AUX" && (isOutOn("CNT") || isOutOn("FAN"))) return "AUX blocked: turn CNT and FAN off first";
+    // CNT and FAN stay locked out in LOW_TEMP, in manual override too
+    if (on && (name == "CNT" || name == "FAN") && _lowTemp) return name + " blocked: low temp protection active";
 
     if (on && name == "CNT") {
         // Apply short cycle protection
