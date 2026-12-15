@@ -110,7 +110,7 @@ The `GoodmanHP` class is the central controller that manages all I/O pins and th
   - **10-minute validation delay** in both directions: temp must stay below threshold for 10 continuous minutes before entering LOW_TEMP, and above threshold for 10 continuous minutes before exiting. If temp reverses during the validation window, the pending transition is cancelled. Prevents fluttering near the threshold
   - Enters `LOW_TEMP` state: shuts down CNT, turns off FAN and RV
   - Turns on W (auxiliary heat) in HEAT mode only
-  - AUX is the thermostat's "outside temp OK" signal: ON normally, OFF while LOW_TEMP is active (if "Enable AUX signal in LOW_TEMP" is checked). It changes only after the 10-minute entry/exit validation, regardless of Y/O, and is OFF during the startup lockout
+  - AUX is the thermostat's "outside temp OK" signal: ON normally, OFF while LOW_TEMP is active (if "Turn AUX off in LOW_TEMP (furnace only)" is checked). It changes only after the 10-minute entry/exit validation, regardless of Y/O, and is OFF during the startup lockout
   - CNT and FAN are locked out while LOW_TEMP is active, including in manual override
   - If thermostat switches to COOL mode (Y+O) while in LOW_TEMP, W is turned off — no heating or cooling operates below 20°F in COOL mode
   - Blocks all compressor activation (CNT) while ambient temp is too low
