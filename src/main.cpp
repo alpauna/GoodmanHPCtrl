@@ -236,7 +236,7 @@ ProjectInfo proj = {
   "CST6CDT,M3.2.0,M11.1.0",  // timezone: US Central with auto DST
   20.0f,              // lowTempThreshold: 20°F default
   true,               // lowTempEnableW: W relay on in LOW_TEMP
-  true,               // lowTempEnableAux: AUX signal participates in LOW_TEMP handling (turned OFF while below threshold)
+  true,               // lowTempEnableAux: AUX output on in LOW_TEMP
   140.0f,             // highSuctionTempThreshold: 140°F default
   false,              // rvFail: not latched
   30000,              // rvShortCycleMs: 30s default

@@ -151,22 +151,6 @@ void GoodmanHP::begin() {
     }
     _cntActivated = false;
 
-    // AUX/LT is a normally-closed circuit at the hardware level: closed (ON) by
-    // default, opens (OFF) specifically when LOW_TEMP is reached. The generic
-    // "all outputs off" loop above just forced it off along with everything
-    // else — restore it to its normal ON state here so a fresh boot that never
-    // enters LOW_TEMP doesn't leave it stuck off. _lowTemp is guaranteed false
-    // at this point (10-minute validation hasn't run yet), so this is safe
-    // regardless of actual ambient conditions; checkLowTempProtection() will
-    // correctly turn it back off once/if LOW_TEMP validates.
-    if (_lowTempEnableAux) {
-        OutPin* aux = getOutput("AUX");
-        if (aux != nullptr) {
-            aux->turnOn();
-            Log.info("HP", "AUX restored to normal ON state at startup (normally-closed circuit)");
-        }
-    }
-
     _startupLockout = true;
     _startupTick = millis();
 
@@ -554,6 +538,13 @@ void GoodmanHP::update() {
     checkLPSFault();
     checkCurrentProtections();
     checkAmbientTemp();
+    applyLowTempOutputs();
+    if (_lowTemp) {
+        // Compressor locked out: skip everything that could start CNT or FAN
+        checkRvHold();
+        validateOutputStates();
+        return;
+    }
     checkYAndActivateCNT();
     checkFanFault();
     accumulateHeatRuntime();
@@ -647,6 +638,13 @@ void GoodmanHP::checkAmbientTemp() {
                 Log.warn("HP", "Low ambient temp %.1fF validated for 10 min, LOW_TEMP protection active",
                          temp);
 
+                // Cancel any running sequence so it can't resume part-way after exit.
+                // _softwareDefrost stays set, so an interrupted defrost restarts.
+                _defrostTransition = _defrostCntPending = _defrostExiting = false;
+                _defrostStartTick = 0;
+                _coolTransition = _coolCntPending = false;
+                _heatTransition = _heatCntPending = false;
+
                 // Immediate output protection
                 OutPin* cnt = getOutput("CNT");
                 if (cnt != nullptr && cnt->isOn()) {
@@ -664,15 +662,6 @@ void GoodmanHP::checkAmbientTemp() {
                     if (w != nullptr) {
                         w->turnOn();
                         Log.info("HP", "W turned ON for LOW_TEMP mode (Y active)");
-                    }
-                }
-
-                // AUX/LT must be OFF while ambient is below the low-temp threshold
-                if (_lowTempEnableAux) {
-                    OutPin* aux = getOutput("AUX");
-                    if (aux != nullptr) {
-                        aux->turnOff();
-                        Log.info("HP", "AUX turned OFF for LOW_TEMP protection");
                     }
                 }
 
@@ -716,13 +705,6 @@ void GoodmanHP::checkAmbientTemp() {
                 OutPin* w = getOutput("W");
                 if (w != nullptr) w->turnOff();
 
-                // AUX/LT resumes normal (ON) once ambient is back above threshold
-                OutPin* aux = getOutput("AUX");
-                if (aux != nullptr) {
-                    aux->turnOn();
-                    Log.info("HP", "AUX turned ON, LOW_TEMP protection cleared");
-                }
-
                 // Don't set _state here — let updateState() determine the correct state
             }
             // Cancel any pending entry (shouldn't happen, but defensive)
@@ -759,6 +741,25 @@ void GoodmanHP::checkAmbientTemp() {
                 Log.info("HP", "W turned OFF in LOW_TEMP");
             }
         }
+    }
+}
+
+void GoodmanHP::applyLowTempOutputs() {
+    // _lowTemp (set and cleared only by checkAmbientTemp(), after 10 min of
+    // validation) is the single control for AUX. CNT and FAN are off with it.
+    if (_lowTemp) {
+        OutPin* cnt = getOutput("CNT");
+        OutPin* fan = getOutput("FAN");
+        if (cnt != nullptr && cnt->isPinOn()) cnt->turnOff();
+        if (fan != nullptr && fan->isPinOn()) fan->turnOff();
+        _cntActivated = false;
+    }
+
+    OutPin* aux = getOutput("AUX");
+    bool auxOn = _lowTemp && _lowTempEnableAux;
+    if (aux != nullptr && aux->isPinOn() != auxOn) {
+        if (auxOn) aux->turnOn(); else aux->turnOff();
+        Log.info("HP", "AUX turned %s (LOW_TEMP %s)", auxOn ? "ON" : "OFF", _lowTemp ? "active" : "not active");
     }
 }
 
@@ -809,9 +810,9 @@ void GoodmanHP::checkCompressorTemp() {
             _cntActivated = false;
         }
 
-        // Keep FAN on to cool the compressor
+        // Keep FAN on to cool the compressor (never in LOW_TEMP)
         OutPin* fan = getOutput("FAN");
-        if (fan != nullptr && !fan->isOn()) {
+        if (fan != nullptr && !fan->isOn() && !_lowTemp) {
             fan->turnOn();
             Log.info("HP", "FAN turned ON to cool compressor");
         }
@@ -2503,6 +2504,11 @@ String GoodmanHP::setManualOutput(const String& name, bool on) {
 
     OutPin* pin = getOutput(name);
     if (pin == nullptr) return "Output not found: " + name;
+
+    // CNT/FAN and AUX are mutually exclusive, in manual override too
+    auto isOutOn = [this](const char* n) { OutPin* p = getOutput(n); return p != nullptr && p->isPinOn(); };
+    if (on && (name == "CNT" || name == "FAN") && (_lowTemp || isOutOn("AUX"))) return name + " blocked: low temp or AUX on";
+    if (on && name == "AUX" && (isOutOn("CNT") || isOutOn("FAN"))) return "AUX blocked: turn CNT and FAN off first";
 
     if (on && name == "CNT") {
         // Apply short cycle protection

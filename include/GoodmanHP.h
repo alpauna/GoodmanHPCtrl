@@ -358,6 +358,7 @@ class GoodmanHP {
     void checkLPSFault();
     void checkCurrentProtections();
     void checkAmbientTemp();
+    void applyLowTempOutputs();
     void checkCompressorTemp();
     void checkSuctionTemp();
     void checkHighSuctionTemp();
